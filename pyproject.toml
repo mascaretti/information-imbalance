@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "information-imbalance"
-version = "0.1.0"
-description = "Compute information imbalance between metric spaces, inspired by DADApy."
+version = "0.2.0"
+description = "Compute information imbalance between metric spaces in JAX."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = {file = "LICENSE"}
 authors = [{name = "Andrea Mascaretti"}]
-keywords = ["information-imbalance", "metric-learning", "neighbourhoods", "statistics"]
+keywords = ["information-imbalance", "metric-learning", "neighbourhoods", "jax"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
@@ -18,14 +18,16 @@ classifiers = [
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Information Analysis",
 ]
-dependencies = ["numpy>=1.26"]
+dependencies = [
+    "jax>=0.4",
+    "jaxlib>=0.4",
+]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "hypothesis>=6"]
@@ -33,6 +35,12 @@ dev = ["pytest>=8", "hypothesis>=6"]
 [tool.setuptools.packages.find]
 where = ["src"]
 exclude = ["tests*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+lint.select = ["E","F","I","B","UP","N","S","SIM","PLE"]
+lint.ignore = ["S101", "N802", "N803", "N806"]
 
 [tool.pytest.ini_options]
 addopts = "-ra"

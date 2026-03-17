@@ -1,50 +1,58 @@
 # Information Imbalance
 
-Pure NumPy implementation of the information imbalance metric from the [DADApy tutorial](https://dadapy.readthedocs.io/en/latest/jupyter_example_2.html). The package measures how well neighbourhood structure in one space is preserved in another (no periodic-distance support).
+JAX implementation of the information imbalance metric from the [DADApy tutorial](https://dadapy.readthedocs.io/en/latest/jupyter_example_2.html). The package measures how well neighbourhood structure in one space is preserved in another.
 
 ## Why this exists
-- Lightweight, dependency-minimal alternative for computing the two directional information imbalances.
-- Supports custom distance functions, subsampling, and reproducible randomness.
-- Exposes both a one-shot API and a small builder for repeated calls.
+- Fast, JIT-compiled computation via JAX (`vmap` + `jit`).
+- Supports custom distance functions and row/column subsampling for scalability.
+- Exposes both a one-shot API and a builder for repeated calls with pre-computed indices.
 
 ## Installation
 
 ```bash
-pip install information-imbalance
+pip install git+https://github.com/mascaretti/information-imbalance.git
 ```
 
-For development (tests, Hypothesis):
+For development:
 
 ```bash
-pip install -e .[dev]
+pip install -e ".[dev]"
 ```
 
 ## Usage
 
 ```python
-import numpy as np
+import jax.numpy as jnp
+from jax import random
 from information_imbalance import information_imbalance, build_information_imbalance
 
-rng = np.random.default_rng(0)
-X = rng.normal(size=(200, 3))          # origin space A
-Y = X[:, :2] + rng.normal(scale=0.05, size=(200, 2))  # destination space B
+key = random.PRNGKey(0)
+k1, k2 = random.split(key)
+X = random.normal(k1, (200, 3))
+Y = X[:, :2] + 0.05 * random.normal(k2, (200, 2))
 
-imb_a_to_b, imb_b_to_a = information_imbalance(X, Y, rng=0, maxk=80)
-print(imb_a_to_b, imb_b_to_a)
+imb_xy, imb_yx = information_imbalance(X, Y, key=key)
+print(float(imb_xy), float(imb_yx))
 
-# If you plan to reuse the same parameters repeatedly
-imbalance_fn = build_information_imbalance(k=2, maxk=80)
-imb_a_to_b, imb_b_to_a = imbalance_fn(X, Y)
+# Pre-compute subsampling indices for repeated calls
+ii_fn = build_information_imbalance(key, sample_size=200)
+imb_xy, imb_yx = ii_fn(X, Y)
 ```
 
-Key arguments:
-- `k`: how many neighbours from the origin space are compared (default: 1).
-- `maxk`: last neighbour considered in the destination space before assigning a random rank (default: `n_samples - 1`).
-- `subset_size`: optional random subsampling of points to reduce the cost on large datasets.
-- `distance_fn`: any callable returning a scalar distance; defaults to Euclidean.
-- `rng`: `numpy.random.Generator` or seed for reproducible sampling and rank tie-breaking.
-
 The function returns `(Δ(X→Y), Δ(Y→X))`, where values near 0 mean the first space predicts the second well, and values near 1 mean little shared structure.
+
+### Distance functions
+
+Built-in: `l2_distance` (default), `l1_distance`, `lhalf_distance`, `hamming_distance`.
+
+Any callable `(x, y) -> scalar` works:
+
+```python
+def cosine_distance(x, y):
+    return 1 - jnp.dot(x, y) / (jnp.linalg.norm(x) * jnp.linalg.norm(y))
+
+imb_xy, imb_yx = information_imbalance(X, Y, key=key, distance_fn=cosine_distance)
+```
 
 ## Testing
 

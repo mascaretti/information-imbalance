@@ -1,197 +1,217 @@
+"""Information Imbalance computation in JAX.
+
+Adapted from the DADApy definition and the deepseek-hidden-states
+implementation (Acevedo, Mascaretti, Rende et al.).
+
+The Information Imbalance Δ(X→Y) measures how well nearest-neighbour
+structure in space X predicts nearest-neighbour structure in space Y.
+Values close to 0 mean X is highly informative about Y.
+"""
+
 from __future__ import annotations
 
-import numpy as np
-from typing import Callable, Iterable, Tuple, Union
+from collections.abc import Callable
 
-ArrayLike = Union[np.ndarray, Iterable[float]]
-DistanceFn = Callable[[np.ndarray, np.ndarray], float]
+import jax
+import jax.numpy as jnp
+from jax import random
+from jax.scipy.stats import rankdata
+
+Array = jax.Array
+DistanceFn = Callable[[Array, Array], float]
 
 
-def hamming_distance(x: np.ndarray, y: np.ndarray) -> float:
+# ---------------------------------------------------------------------------
+# Distance functions
+# ---------------------------------------------------------------------------
+
+
+def l2_distance(x: Array, y: Array) -> Array:
+    """Euclidean distance between two vectors."""
+    return jnp.linalg.norm(x - y)
+
+
+def l1_distance(x: Array, y: Array) -> Array:
+    """Manhattan (L1) distance between two vectors."""
+    return jnp.sum(jnp.abs(x - y))
+
+
+def hamming_distance(x: Array, y: Array) -> Array:
     """Count the number of coordinates that differ between ``x`` and ``y``."""
-    return float(np.count_nonzero(np.asarray(x) != np.asarray(y)))
+    return jnp.sum(x != y)
 
 
-def l2_distance(x: np.ndarray, y: np.ndarray) -> float:
-    """Compute the Euclidean distance between two vectors."""
-    x_arr = np.asarray(x, dtype=float)
-    y_arr = np.asarray(y, dtype=float)
-    return float(np.linalg.norm(x_arr - y_arr))
+def lhalf_distance(x: Array, y: Array) -> Array:
+    """L_{1/2} pseudo-metric: ``(sum sqrt|x_i - y_i|)^2``."""
+    return jnp.sum(jnp.sqrt(jnp.abs(x - y))) ** 2
 
 
-def pairwise_distances(
-    distance_fn: DistanceFn, xs: np.ndarray, ys: np.ndarray
-) -> np.ndarray:
-    """Compute the pairwise distances between two sets of vectors."""
-    xs_arr = np.asarray(xs)
-    ys_arr = np.asarray(ys)
-    if xs_arr.ndim != 2 or ys_arr.ndim != 2:
-        raise ValueError("pairwise_distances expects two 2D arrays.")
+# ---------------------------------------------------------------------------
+# Pairwise distances
+# ---------------------------------------------------------------------------
 
-    if distance_fn is l2_distance:
-        # Fast path for Euclidean distances.
-        diff = xs_arr[:, None, :] - ys_arr[None, :, :]
-        return np.linalg.norm(diff, axis=-1)
 
-    distances = np.empty((xs_arr.shape[0], ys_arr.shape[0]), dtype=float)
-    for i, x in enumerate(xs_arr):
-        for j, y in enumerate(ys_arr):
-            distances[i, j] = distance_fn(x, y)
-    return distances
+def pairwise_distances(distance_fn: DistanceFn, xs: Array, ys: Array) -> Array:
+    """Pairwise distances between rows of ``xs`` and ``ys``.
+
+    Returns array of shape ``(len(xs), len(ys))``.
+    """
+    return jax.vmap(lambda x: jax.vmap(lambda y: distance_fn(x, y))(ys))(xs)
+
+
+# ---------------------------------------------------------------------------
+# Core rank computation (vmapped)
+# ---------------------------------------------------------------------------
+
+
+def _compute_relative_rank(x_dist: Array, y_dist: Array) -> tuple[Array, Array]:
+    """For one query point, compute its Y-rank among X-nearest neighbours."""
+    x_rank = rankdata(x_dist, method="min")
+    y_rank = rankdata(y_dist, method="min")
+    rel_ranks = jnp.where(x_rank == 1, y_rank - 1, -1)
+    return jnp.sum(rel_ranks, where=rel_ranks != -1), jnp.asarray(rel_ranks != -1).sum()
+
+
+_batch_relative_ranks = jax.vmap(_compute_relative_rank)
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
 
 
 def information_imbalance(
-    X: ArrayLike,
-    Y: ArrayLike,
+    X: Array,
+    Y: Array,
     *,
+    key: Array,
     distance_fn: DistanceFn = l2_distance,
-    k: int = 1,
-    maxk: int | None = None,
     subset_size: int | None = None,
-    rng: np.random.Generator | int | None = None,
-) -> Tuple[float, float]:
+) -> tuple[Array, Array]:
     """Compute the information imbalance between two spaces.
 
-    The implementation mirrors the definition used in DADApy's tutorial on
-    information imbalance, excluding the periodic-distance extensions. The
-    imbalance :math:`\\Delta(A \\rightarrow B)` measures how well the nearest
-    neighbours in ``X`` (space A) are preserved when ranked in ``Y`` (space B).
+    Uses a row/column subsampling scheme for scalability:
+    - 500 row samples (queries) if ``N >= 2500``, else 20% of N
+    - remaining points serve as the reference set
 
     Args:
-        X: Sample matrix of shape (n_samples, n_features_X) for the origin space.
-        Y: Sample matrix of shape (n_samples, n_features_Y) for the destination space.
-        distance_fn: Function used to compute distances between points.
-        k: Number of neighbours from the origin space whose ranks are compared.
-        maxk: Maximum neighbour order considered in the destination space. If a
-            neighbour from ``X`` ranks beyond ``maxk`` in ``Y`` a random rank in
-            ``[maxk + 1, n_samples - 1]`` is assigned, following DADApy.
-        subset_size: Optional number of samples to subsample (without replacement)
-            before computing distances. Defaults to using the entire dataset.
-        rng: Random generator or seed for subsampling and random rank assignment.
+        X: (N, p_x) origin space.
+        Y: (N, p_y) destination space.
+        key: JAX random key for subsampling.
+        distance_fn: function ``(x, y) -> scalar``; defaults to L2.
+        subset_size: optional fixed number of row samples.
 
     Returns:
-        A tuple ``(delta_X_to_Y, delta_Y_to_X)`` with the two directional
-        information imbalances.
+        ``(Δ(X→Y), Δ(Y→X))`` — both in [0, 1].
     """
-    rng = np.random.default_rng(rng)
-    X_arr = np.asarray(X, dtype=float)
-    Y_arr = np.asarray(Y, dtype=float)
-
-    if X_arr.ndim != 2 or Y_arr.ndim != 2:
-        raise ValueError("X and Y must be two-dimensional arrays.")
-    if X_arr.shape[0] != Y_arr.shape[0]:
-        raise ValueError("X and Y must contain the same number of samples.")
-
-    n_samples = X_arr.shape[0]
-    if n_samples < 2:
-        raise ValueError("At least two samples are required.")
-    if k < 1:
-        raise ValueError("k must be at least 1.")
+    X = jnp.asarray(X)
+    Y = jnp.asarray(Y)
+    N = X.shape[0]
 
     if subset_size is not None:
-        if subset_size < 2:
-            raise ValueError("subset_size must be at least 2.")
-        subset_size = min(subset_size, n_samples)
-        if subset_size < n_samples:
-            indices = rng.choice(n_samples, size=subset_size, replace=False)
-            X_arr = X_arr[indices]
-            Y_arr = Y_arr[indices]
-            n_samples = subset_size
+        n_row_samples = jnp.minimum(subset_size, N).astype(int)
+    else:
+        n_row_samples = (
+            jnp.array(500) if N >= 2500 else jnp.floor(0.2 * N).astype(int)
+        )
+    n_col_samples = (N - n_row_samples).astype(int)
 
-    if k >= n_samples:
-        raise ValueError("k must be smaller than the number of samples.")
+    key, k1, k2 = random.split(key, 3)
+    indices_rows = random.choice(k1, N, shape=(n_row_samples,), replace=False)
 
-    if maxk is None:
-        maxk = n_samples - 1
-    maxk = max(min(maxk, n_samples - 1), k)
+    remaining = jnp.setdiff1d(jnp.arange(N), indices_rows)
+    indices_cols = random.choice(k2, remaining, shape=(n_col_samples,), replace=False)
 
-    order_x, order_y, rank_x, rank_y = _sorted_neighbors(
-        X_arr, Y_arr, distance_fn=distance_fn
+    d_X = pairwise_distances(distance_fn, X[indices_rows], X[indices_cols])
+    d_Y = pairwise_distances(distance_fn, Y[indices_rows], Y[indices_cols])
+
+    ranks, cards = _batch_relative_ranks(d_X, d_Y)
+    total_cards = jnp.sum(cards)
+    imb_xy = jnp.where(
+        total_cards > 0,
+        2.0 * (jnp.sum(ranks) / total_cards) / (n_col_samples - 1.0),
+        jnp.nan,
     )
-    imb_xy = _directional_imbalance(order_x, rank_y, rng=rng, k=k, maxk=maxk)
-    imb_yx = _directional_imbalance(order_y, rank_x, rng=rng, k=k, maxk=maxk)
-    return float(imb_xy), float(imb_yx)
+
+    r_ranks, r_cards = _batch_relative_ranks(d_Y, d_X)
+    total_r_cards = jnp.sum(r_cards)
+    imb_yx = jnp.where(
+        total_r_cards > 0,
+        2.0 * (jnp.sum(r_ranks) / total_r_cards) / (n_col_samples - 1.0),
+        jnp.nan,
+    )
+
+    return imb_xy, imb_yx
 
 
 def build_information_imbalance(
-    *,
+    key: Array,
+    sample_size: int,
     distance_fn: DistanceFn = l2_distance,
-    k: int = 1,
-    maxk: int | None = None,
     subset_size: int | None = None,
-    rng: np.random.Generator | int | None = None,
-) -> Callable[[ArrayLike, ArrayLike], Tuple[float, float]]:
-    """Create a reusable information-imbalance callable with preset parameters."""
+) -> Callable[[Array, Array], tuple[Array, Array]]:
+    """Construct a JIT-compiled function that computes ``II(X→Y)`` and ``II(Y→X)``.
 
-    def imbalance_fn(X: ArrayLike, Y: ArrayLike) -> Tuple[float, float]:
-        return information_imbalance(
-            X,
-            Y,
-            distance_fn=distance_fn,
-            k=k,
-            maxk=maxk,
-            subset_size=subset_size,
-            rng=rng,
+    Pre-computes the row/column subsampling indices so repeated calls
+    reuse the same partition.
+
+    Args:
+        key: JAX random key for subsampling.
+        sample_size: number of data points N.
+        distance_fn: function ``(x, y) -> scalar``; defaults to L2.
+        subset_size: optional fixed number of row samples.
+
+    Returns:
+        Callable ``(X, Y) -> (Δ(X→Y), Δ(Y→X))``.
+    """
+    N = sample_size
+
+    if subset_size is not None:
+        n_row_samples = min(subset_size, N)
+    else:
+        n_row_samples = 500 if N >= 2500 else int(0.2 * N)
+    n_col_samples = N - n_row_samples
+
+    key, k1, k2 = random.split(key, 3)
+    indices_rows = random.choice(k1, N, shape=(n_row_samples,), replace=False)
+
+    remaining = jnp.setdiff1d(jnp.arange(N), indices_rows)
+    indices_cols = random.choice(k2, remaining, shape=(n_col_samples,), replace=False)
+
+    def _imbalance(X: Array, Y: Array) -> tuple[Array, Array]:
+        d_X = pairwise_distances(distance_fn, X[indices_rows], X[indices_cols])
+        d_Y = pairwise_distances(distance_fn, Y[indices_rows], Y[indices_cols])
+
+        ranks, cards = _batch_relative_ranks(d_X, d_Y)
+        total_cards = jnp.sum(cards)
+        imb_xy = jnp.where(
+            total_cards > 0,
+            2.0 * (jnp.sum(ranks) / total_cards) / (n_col_samples - 1.0),
+            jnp.nan,
         )
 
-    return imbalance_fn
-
-
-def _sorted_neighbors(
-    X: np.ndarray, Y: np.ndarray, distance_fn: DistanceFn
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    dist_x = pairwise_distances(distance_fn, X, X)
-    dist_y = pairwise_distances(distance_fn, Y, Y)
-
-    _ensure_self_first(dist_x)
-    _ensure_self_first(dist_y)
-
-    order_x = np.argsort(dist_x, axis=1, kind="stable")
-    order_y = np.argsort(dist_y, axis=1, kind="stable")
-
-    rank_x = np.empty_like(order_x)
-    rank_y = np.empty_like(order_y)
-
-    row_indices = np.arange(order_x.shape[0])[:, None]
-    rank_x[row_indices, order_x] = np.arange(order_x.shape[1])
-    rank_y[row_indices, order_y] = np.arange(order_y.shape[1])
-
-    return order_x, order_y, rank_x, rank_y
-
-
-def _directional_imbalance(
-    origin_order: np.ndarray,
-    target_ranks: np.ndarray,
-    *,
-    rng: np.random.Generator,
-    k: int,
-    maxk: int,
-) -> float:
-    n_samples = origin_order.shape[0]
-    neighbours = origin_order[:, 1 : k + 1]
-
-    conditional_ranks = target_ranks[np.arange(n_samples)[:, None], neighbours]
-    out_of_range = conditional_ranks > maxk
-    if np.any(out_of_range):
-        conditional_ranks = conditional_ranks.copy()
-        conditional_ranks[out_of_range] = rng.integers(
-            low=maxk + 1, high=n_samples, size=int(out_of_range.sum())
+        r_ranks, r_cards = _batch_relative_ranks(d_Y, d_X)
+        total_r_cards = jnp.sum(r_cards)
+        imb_yx = jnp.where(
+            total_r_cards > 0,
+            2.0 * (jnp.sum(r_ranks) / total_r_cards) / (n_col_samples - 1.0),
+            jnp.nan,
         )
 
-    return float(conditional_ranks.mean() / (n_samples / 2.0))
+        return imb_xy, imb_yx
+
+    return jax.jit(_imbalance)
 
 
-def _ensure_self_first(distances: np.ndarray) -> None:
-    np.fill_diagonal(distances, -np.inf)
-
-
-# Backwards compatible alias.
+# Backwards compatible alias
 L2_distance = l2_distance
 
 __all__ = [
     "build_information_imbalance",
     "hamming_distance",
     "information_imbalance",
+    "l1_distance",
     "l2_distance",
+    "lhalf_distance",
     "pairwise_distances",
 ]
